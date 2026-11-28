@@ -1,0 +1,16 @@
+name: Verificar DiscoLume
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Testar com arquivos descartáveis
+        run: swift test
+      - name: Empacotar e conferir a assinatura
+        run: ./Scripts/build.sh
+      - name: Conferir bloqueio de rede com controle positivo
+        run: python3 Scripts/test-network-denial.py out/DiscoLume.app
