@@ -10,7 +10,8 @@ codesign --display --entitlements - --xml "$bundle" > "$temp/signed.plist" 2>/de
 /usr/bin/python3 - "$temp/signed.plist" "$bundle" <<'PY'
 import pathlib, plistlib, sys
 entitlements = plistlib.loads(pathlib.Path(sys.argv[1]).read_bytes())
-expected = {"com.apple.security.app-sandbox", "com.apple.security.files.user-selected.read-write"}
+expected = {"com.apple.security.app-sandbox", "com.apple.security.files.user-selected.read-write",
+            "com.apple.security.files.bookmarks.app-scope"}
 if set(entitlements) != expected or not all(v is True for v in entitlements.values()):
     raise SystemExit("Unexpected entitlements: " + repr(entitlements))
 root = pathlib.Path(sys.argv[2])

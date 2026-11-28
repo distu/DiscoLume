@@ -174,7 +174,20 @@ enum LocalFilesystem {
         return try work()
     }
 
-    static func mounts() throws -> Mounts {
+    struct MountedFilesystem: Sendable {
+        let path: String
+        let source: String
+        let filesystem: String
+        let identity: String
+        let flags: UInt32
+        let capacityBytes: Int64?
+
+        var isLocal: Bool { flags & UInt32(MNT_LOCAL) != 0 && flags & UInt32(MNT_AUTOMOUNTED) == 0 }
+        var isBrowsable: Bool { flags & UInt32(MNT_DONTBROWSE) == 0 }
+        var isReadOnly: Bool { flags & UInt32(MNT_RDONLY) != 0 }
+    }
+
+    static func mountTable() throws -> [MountedFilesystem] {
         let wait = Int32(MNT_NOWAIT)
         let count = getfsstat(nil, 0, wait)
         guard count > 0, count < 16_384 else {
@@ -188,21 +201,29 @@ enum LocalFilesystem {
         guard returned >= 0, Int(returned) < capacity else {
             throw ScanError.filesystem("Tabela de volumes", returned < 0 ? errno : EOVERFLOW)
         }
-        var paths: Set<String> = []
-        var remote: Set<String> = []
-        for index in 0..<Int(returned) {
-            let path = withUnsafePointer(to: &entries[index].f_mntonname) {
-                $0.withMemoryRebound(to: CChar.self, capacity: 1024) { String(validatingUTF8: $0) }
-            }
-            guard let path else { continue }
-            let key = Mounts.pathKey(path)
-            paths.insert(key)
-            let flags = entries[index].f_flags
-            if flags & UInt32(MNT_LOCAL) == 0 || flags & UInt32(MNT_AUTOMOUNTED) != 0 {
-                remote.insert(key)
-            }
+        return entries.prefix(Int(returned)).compactMap { entry in
+            guard let path = string(from: entry.f_mntonname) else { return nil }
+            let source = string(from: entry.f_mntfromname) ?? ""
+            let filesystem = string(from: entry.f_fstypename) ?? ""
+            let (bytes, overflow) = entry.f_blocks.multipliedReportingOverflow(by: UInt64(entry.f_bsize))
+            let id = entry.f_fsid.val
+            return MountedFilesystem(path: path, source: source, filesystem: filesystem,
+                                     identity: "\(id.0):\(id.1)", flags: entry.f_flags,
+                                     capacityBytes: overflow || bytes == 0 ? nil : Int64(exactly: bytes))
         }
-        return Mounts(mountpoints: paths, remoteOrAutomounted: remote)
+    }
+
+    private static func string<T>(from value: T) -> String? {
+        withUnsafeBytes(of: value) { bytes in
+            let end = bytes.firstIndex(of: 0) ?? bytes.count
+            return String(bytes: bytes.prefix(end), encoding: .utf8)
+        }
+    }
+
+    static func mounts() throws -> Mounts {
+        let entries = try mountTable()
+        return Mounts(mountpoints: Set(entries.map { Mounts.pathKey($0.path) }),
+                      remoteOrAutomounted: Set(entries.filter { !$0.isLocal }.map { Mounts.pathKey($0.path) }))
     }
 
     static func openDirectory(_ input: URL, mounts: Mounts) throws -> Directory {

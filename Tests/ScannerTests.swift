@@ -137,6 +137,39 @@ final class ScannerTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: replacement.path))
     }
 
+    func testCleanupUsesVerifiedStartupDataAliasAndKeepsScannedURL() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let relativePath = ".npm/_logs/2024-03-02T11_05_00_000Z-debug-0.log"
+        let original = try fixture.file(relativePath)
+        let old = Date.now.addingTimeInterval(-60 * 24 * 60 * 60)
+        try fixture.age(original, modified: old, accessed: old)
+
+        let dataAlias = URL(fileURLWithPath: "/System/Volumes/Data" + fixture.root.path, isDirectory: true)
+        let report = try await DiskScanner.scan(root: dataAlias)
+        XCTAssertEqual(report.root.url.path, dataAlias.path)
+        let candidates = QuickCleanup.preview(report: report, home: fixture.root, now: .now)
+        XCTAssertEqual(candidates.map(\.url.path), [dataAlias.path + "/" + relativePath])
+        let candidate = try XCTUnwrap(candidates.first)
+
+        let saved = URL(fileURLWithPath: fixture.root.path + "-saved", isDirectory: true)
+        try FileManager.default.moveItem(at: fixture.root, to: saved)
+        defer { try? FileManager.default.moveItem(at: saved, to: fixture.root) }
+        XCTAssertTrue(QuickCleanup.preview(report: report, home: fixture.root, now: .now).isEmpty)
+        XCTAssertThrowsError(try QuickCleanup.moveToTrash(candidate)) {
+            guard case CleanupError.changed = $0 else {
+                return XCTFail("Expected revoked alias identity, got \($0)")
+            }
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: saved.path + "/" + relativePath))
+        try FileManager.default.moveItem(at: saved, to: fixture.root)
+
+        let trashed = try QuickCleanup.moveToTrash(candidate)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: original.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: trashed.path))
+        try FileManager.default.moveItem(at: trashed, to: original)
+    }
+
     private struct Fixture {
         let root: URL
 
