@@ -133,6 +133,41 @@ final class FullDiskIndexTests: XCTestCase {
         } catch is CancellationError {}
     }
 
+    func testSealedMountBoundarySeparatesDataFirmlinksWithTheSameDevice() throws {
+        let mounts = try LocalFilesystem.mounts()
+        let dataPath = "/System/Volumes/Data"
+        guard mounts.mountpoints.contains(LocalFilesystem.Mounts.pathKey(dataPath)) else {
+            throw XCTSkip("This macOS layout has no separate startup Data volume")
+        }
+
+        func openDirectory(_ path: String) throws -> LocalFilesystem.Directory {
+            try LocalFilesystem.openDirectory(URL(fileURLWithPath: path, isDirectory: true), mounts: mounts,
+                                              includeResidentDirectories: true)
+        }
+        let system = try openDirectory("/")
+        defer { close(system.fd) }
+        let systemBin = try openDirectory("/bin")
+        defer { close(systemBin.fd) }
+        let users = try openDirectory("/Users")
+        defer { close(users.fd) }
+        let data = try openDirectory(dataPath)
+        defer { close(data.fd) }
+        let dataUsers = try openDirectory(dataPath + "/Users")
+        defer { close(dataUsers.fd) }
+        let selectedFolder = try openDirectory("/System")
+        defer { close(selectedFolder.fd) }
+
+        let systemBoundary = try FullWalk.MountBoundary(directory: system, mounts: mounts)
+        let dataBoundary = try FullWalk.MountBoundary(directory: data, mounts: mounts)
+        let folderBoundary = try FullWalk.MountBoundary(directory: selectedFolder, mounts: mounts)
+        XCTAssertEqual(FileIdentity(users.metadata), FileIdentity(dataUsers.metadata))
+        XCTAssertTrue(try systemBoundary.contains(systemBin.fd, at: systemBin.url))
+        XCTAssertFalse(try systemBoundary.contains(users.fd, at: users.url))
+        XCTAssertTrue(try dataBoundary.contains(dataUsers.fd, at: dataUsers.url))
+        XCTAssertTrue(try dataBoundary.contains(users.fd, at: users.url))
+        XCTAssertTrue(try folderBoundary.contains(users.fd, at: users.url))
+    }
+
     private struct Fixture {
         let root: URL
 

@@ -170,8 +170,8 @@ final class MacAccessSession {
 }
 
 struct VolumeSidebar: View {
+    @ObservedObject var browser: VolumeBrowser
     let onVolume: (LocalVolume, URL) -> Void
-    @StateObject private var browser = VolumeBrowser()
     private let notifications = NSWorkspace.shared.notificationCenter
     @State private var refreshID = 0
 

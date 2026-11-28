@@ -87,11 +87,25 @@ final class AppModel: ObservableObject {
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        scan(url)
+        if url.path == "/" {
+            do {
+                if let startup = try LocalVolumes.discover().first(where: \.isStartup) {
+                    scan(startup, grant: url)
+                    return
+                }
+            } catch { self.error = error.localizedDescription; return }
+        }
+        diskName = nil
+        scan(url, grant: nil, preserve: nil, mount: nil)
     }
 
     private var activeMount: String?
-    func scan(_ url: URL, grant: URL? = nil, mount: String? = nil) { scan(url, grant: grant, preserve: nil, mount: mount) }
+    private var diskName: String?
+    func scan(_ volume: LocalVolume, grant: URL) {
+        guard !deleting && !cleaning else { return }
+        diskName = volume.name
+        scan(volume.url, grant: grant, preserve: nil, mount: volume.mountedIdentity)
+    }
     func refresh() { if let root = report?.root.url { scan(root, grant: nil, preserve: current?.url, mount: activeMount) } }
     private func scan(_ url: URL, grant: URL?, preserve: URL?, mount: String?) {
         guard !deleting && !cleaning else { return }
@@ -181,8 +195,9 @@ final class AppModel: ObservableObject {
         }
     }
     func displayName(_ entry: DiskEntry) -> String {
+        if let diskName, entry.url == report?.root.url { return diskName }
         if report?.root.url.path == "/System/Volumes/Data" {
-            if entry.url.path == "/System/Volumes/Data" { return "Disco de inicialização — Dados" }
+            if entry.url.path == "/System/Volumes/Data" { return "Disco de inicialização" }
             if entry.url.path == "/" { return "Sistema do macOS" }
         }
         return entry.name
@@ -350,6 +365,7 @@ final class AppModel: ObservableObject {
 
 struct ContentView: View {
     @StateObject private var model = AppModel()
+    @StateObject private var disks = VolumeBrowser()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         HStack(spacing: 0) {
@@ -399,7 +415,7 @@ struct ContentView: View {
             nav("Limpeza rápida", icon: "sparkles", index: 1)
             nav("Docker offline", icon: "shippingbox", index: 2)
             nav("Revisão de segurança", icon: "shield", index: 3)
-            VolumeSidebar { volume, authorizedURL in model.scan(volume.url, grant: authorizedURL, mount: volume.mountedIdentity) }.padding(.top, 14)
+            VolumeSidebar(browser: disks, onVolume: model.scan).padding(.top, 14)
             Spacer(minLength: 16)
             HStack(alignment: .top, spacing: 9) {
                 Image(systemName: "lock.shield").foregroundStyle(Palette.accent)
@@ -450,8 +466,12 @@ struct ContentView: View {
                     Text("ANÁLISE LOCAL DE ARQUIVOS").font(.system(size: 10, weight: .bold)).tracking(1.8).foregroundStyle(Palette.accent)
                     Text("Seu espaço,\nem outra luz.").font(.system(size: 42, weight: .bold, design: .rounded)).tracking(-1.8).fixedSize(horizontal: false, vertical: true)
                     Text("Descubra o que ocupa espaço no seu Mac e encontre, com calma, o que pode sair.").font(.system(size: 15)).foregroundStyle(Palette.muted).lineSpacing(5).fixedSize(horizontal: false, vertical: true)
-                    Button(action: model.chooseFolder) { Label("Escolher uma pasta", systemImage: "folder") }.buttonStyle(AccentButton()).padding(.top, 10)
-                    Text("A análise é local e começa pela pasta que você escolher.").font(.caption).foregroundStyle(Palette.muted)
+                    if let startup = disks.volumes.first(where: \.isStartup) {
+                        Button { disks.select(startup, start: model.scan) } label: {
+                            Label("Analisar " + startup.name, systemImage: "internaldrive")
+                        }.buttonStyle(AccentButton()).padding(.top, 10)
+                    }
+                    Text("Selecione um disco na barra lateral para analisar suas pastas.").font(.caption).foregroundStyle(Palette.muted)
                 }.frame(maxWidth: 360, alignment: .leading)
                 VStack(alignment: .leading, spacing: 12) {
                     HStack { Text("MAPA DE ESPAÇO").tracking(1.5); Spacer(); Text("EXEMPLO") }.font(.system(size: 9, weight: .bold)).foregroundStyle(Palette.muted)
@@ -471,6 +491,9 @@ struct ContentView: View {
                             VStack(alignment: .leading, spacing: 5) {
                                 Text(model.displayName(current)).font(.system(size: 30, weight: .bold)).lineLimit(1)
                                 Text(current.url.path).font(.caption).foregroundStyle(Palette.muted).lineLimit(1).truncationMode(.middle)
+                                if let report = model.report, current.url == report.root.url {
+                                    Text("\(report.visitedEntries.formatted()) itens visitados na varredura").font(.caption).foregroundStyle(Palette.muted)
+                                }
                             }
                             Spacer()
                             Button("Abrir no Finder") { model.openCurrentInFinder() }

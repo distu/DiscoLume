@@ -20,7 +20,7 @@ public struct WalkCoverage: Sendable {
 }
 
 /// Depth-first enumeration retains directory streams only for the current branch.
-/// Names are resolved at their open parent descriptor. Children on other devices
+/// Names are resolved at their open parent descriptor. Children on other mounts
 /// are handled at their own volume root, never as an implicit network access.
 public enum FullWalk {
     private final class Frame {
@@ -33,12 +33,45 @@ public enum FullWalk {
         deinit { closedir(stream) }
     }
 
+    struct MountBoundary {
+        private let root: (Int32, Int32)?
+
+        init(directory: LocalFilesystem.Directory, mounts: LocalFilesystem.Mounts) throws {
+            // Volume-wide analysis owns one mount. An explicitly chosen subfolder
+            // can still contain readable firmlinks on the same device.
+            if mounts.mountpoints.contains(LocalFilesystem.Mounts.pathKey(directory.url.path)) {
+                root = try Self.mountID(at: directory.fd, url: directory.url)
+            } else {
+                root = nil
+            }
+        }
+
+        func contains(_ fd: Int32, at url: URL) throws -> Bool {
+            guard let root else { return true }
+            // APFS firmlinks can keep st_dev unchanged across different mounts.
+            return try Self.mountID(at: fd, url: url) == root
+        }
+
+        private static func mountID(at fd: Int32, url: URL) throws -> (Int32, Int32) {
+            var mount = statfs()
+            guard fstatfs(fd, &mount) == 0 else { throw ScanError.filesystem(url.path, errno) }
+            return mount.f_fsid.val
+        }
+    }
+
     public static func run(root: URL, expectedMountIdentity: String? = nil,
                            visit: (WalkItem) throws -> Void) throws -> WalkCoverage {
         try LocalFilesystem.withoutMaterialization {
             let mounts = try LocalFilesystem.mounts()
             let location = try LocalFilesystem.openDirectory(root, mounts: mounts, expectedMountIdentity: expectedMountIdentity,
                                                             includeResidentDirectories: true)
+            let boundary: MountBoundary
+            do {
+                boundary = try MountBoundary(directory: location, mounts: mounts)
+            } catch {
+                close(location.fd)
+                throw error
+            }
             guard let stream = fdopendir(location.fd) else {
                 let code = errno; close(location.fd); throw ScanError.filesystem(root.path, code)
             }
@@ -82,20 +115,42 @@ public enum FullWalk {
                 switch LocalFilesystem.type(st) {
                 case S_IFDIR:
                     let folder = frame.url.appendingPathComponent(name, isDirectory: true)
-                    try directory(folder, .directoryEnter, stack.count, true)
+                    let depth = stack.count
                     let child = openat(fd, name, LocalFilesystem.directoryFlags)
                     var opened = stat()
-                    var failure: Int32 = 0
-                    if child < 0 { failure = errno }
-                    else if fstat(child, &opened) != 0 { failure = errno }
-                    else if FileIdentity(opened) != FileIdentity(st) || LocalFilesystem.isDataless(opened) { failure = ESTALE }
-                    else if let childStream = fdopendir(child) {
-                        stack.append(Frame(stream: childStream, url: folder, baseline: coverage.issueCount))
-                        continue
-                    } else { failure = errno }
+                    var failure: String
+                    if child < 0 {
+                        failure = String(cString: strerror(errno))
+                    } else if fstat(child, &opened) != 0 {
+                        failure = String(cString: strerror(errno))
+                    } else if FileIdentity(opened) != FileIdentity(st) || LocalFilesystem.isDataless(opened) {
+                        failure = String(cString: strerror(ESTALE))
+                    } else {
+                        let containsChild: Bool?
+                        do {
+                            containsChild = try boundary.contains(child, at: folder)
+                            failure = ""
+                        } catch {
+                            containsChild = nil
+                            failure = error.localizedDescription
+                        }
+                        if let containsChild {
+                            guard containsChild else {
+                                close(child)
+                                continue
+                            }
+                            if let childStream = fdopendir(child) {
+                                stack.append(Frame(stream: childStream, url: folder, baseline: coverage.issueCount))
+                                try directory(folder, .directoryEnter, depth, true)
+                                continue
+                            }
+                            failure = String(cString: strerror(errno))
+                        }
+                    }
                     if child >= 0 { close(child) }
-                    coverage.issue(folder, String(cString: strerror(failure)))
-                    try directory(folder, .directoryLeave, stack.count, false)
+                    try directory(folder, .directoryEnter, depth, true)
+                    coverage.issue(folder, failure)
+                    try directory(folder, .directoryLeave, depth, false)
                 case S_IFREG:
                     let entry = DiskEntry(url: url, kind: .file, logicalBytes: max(0, st.st_size),
                                           allocatedBytes: max(0, st.st_blocks) * 512, children: [],
