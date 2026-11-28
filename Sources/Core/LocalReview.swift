@@ -16,10 +16,10 @@ public enum DiskLocalFile {
     }
 
     private static func withFile<T>(_ url: URL, limit: Int64, knownMounts: LocalFilesystem.Mounts?,
-                                    _ body: (Int32, stat) throws -> T) throws -> T {
+                                    expectedIdentity: FileIdentity?, allowResidentCloud: Bool, _ body: (Int32, stat) throws -> T) throws -> T {
         guard preventCloudDownloads(), url.isFileURL, url.host.map({ $0.isEmpty || $0 == "localhost" }) ?? true,
               url.path.hasPrefix("/"), !url.path.utf8.contains(0),
-              !url.pathComponents.contains(".."), !LocalFilesystem.isManagedCloud(url) else {
+              !url.pathComponents.contains(".."), allowResidentCloud || !LocalFilesystem.isManagedCloud(url) else {
             throw ReviewError("Escolha um arquivo local disponível neste Mac.")
         }
         let mounts = try knownMounts ?? LocalFilesystem.mounts()
@@ -39,6 +39,9 @@ public enum DiskLocalFile {
         guard fstat(metadata, &initial) == 0, initial.st_mode & S_IFMT == S_IFREG,
               initial.st_flags & UInt32(SF_DATALESS) == 0 else {
             throw ReviewError("Somente arquivos regulares residentes em volume local podem ser lidos.")
+        }
+        if let expectedIdentity, FileIdentity(initial) != expectedIdentity {
+            throw ReviewError("O arquivo foi substituído antes da leitura.")
         }
         guard initial.st_size >= 0, initial.st_size <= limit else {
             throw ReviewError("O arquivo excede o limite desta leitura (\(limit) bytes).")
@@ -62,14 +65,16 @@ public enum DiskLocalFile {
     }
 
     fileprivate static func stream(_ url: URL, limit: Int64, knownMounts: LocalFilesystem.Mounts? = nil,
+                                   expectedIdentity: FileIdentity? = nil, allowResidentCloud: Bool = false,
                                    consume: (Data) throws -> Void) throws -> (stat, Bool) {
-        try withFile(url, limit: limit, knownMounts: knownMounts) { fd, metadata in
+        try withFile(url, limit: limit, knownMounts: knownMounts, expectedIdentity: expectedIdentity,
+                     allowResidentCloud: allowResidentCloud) { fd, metadata in
             var buffer = [UInt8](repeating: 0, count: 128 * 1024)
             var consumed: Int64 = 0
-            while true {
+            while consumed < metadata.st_size {
                 try Task.checkCancellation()
-                let count = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
-                if count == 0 { break }
+                let request = min(buffer.count, Int(clamping: metadata.st_size - consumed))
+                let count = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, request) }
                 if count < 0 && errno == EINTR { continue }
                 guard count > 0 else { throw ReviewError("Falha de leitura. Verificação incompleta.") }
                 consumed += Int64(count)
@@ -112,11 +117,12 @@ public struct ThreatHashes: Sendable {
 }
 
 public struct ThreatSweep: Sendable {
-    public fileprivate(set) var examined = 0
-    public fileprivate(set) var skipped = 0
-    public fileprivate(set) var findings: [String] = []
-    public fileprivate(set) var bytesRead: Int64 = 0
-    public fileprivate(set) var isPartial = false
+    public internal(set) var examined = 0
+    public internal(set) var skipped = 0
+    public internal(set) var findings: [String] = []
+    public internal(set) var findingCount = 0
+    public internal(set) var bytesRead: Int64 = 0
+    public internal(set) var isPartial = false
 }
 
 public enum LocalReview {
@@ -153,13 +159,7 @@ public enum LocalReview {
             guard file.logicalBytes <= limit else { report.skipped += 1; continue }
             attempts += 1
             do {
-                let inspection = try inspectFile(file.url, hashes: hashes, limit: limit, mounts: mounts) {
-                    report.bytesRead += Int64($0)
-                }
-                report.examined += 1
-                if !inspection.alerts.isEmpty {
-                    report.findings.append("\(file.url.path) — " + inspection.alerts.joined(separator: " "))
-                }
+                try review(file, hashes: hashes, limit: limit, mounts: mounts, findingSampleLimit: .max, report: &report)
             } catch is CancellationError { throw CancellationError() }
             catch { report.skipped += 1 }
             if attempts % 32 == 0 { progress(index + 1, files.count) }
@@ -169,11 +169,34 @@ public enum LocalReview {
         return report
     }
 
+    /// Accounts for every physical read, including bytes read before a file changed or an I/O error.
+    static func review(_ file: DiskEntry, hashes: ThreatHashes?, limit: Int64 = .max,
+                       mounts: LocalFilesystem.Mounts, findingSampleLimit: Int, allowResidentCloud: Bool = false,
+                       report: inout ThreatSweep) throws {
+        guard let identity = file.fingerprint?.identity else {
+            throw ReviewError("Identidade do arquivo indisponível.")
+        }
+        let inspection = try inspectFile(file.url, hashes: hashes, limit: limit, mounts: mounts,
+                                         expectedIdentity: identity, allowResidentCloud: allowResidentCloud) { count in
+            let (total, overflow) = report.bytesRead.addingReportingOverflow(Int64(count))
+            report.bytesRead = overflow ? .max : total
+        }
+        report.examined += 1
+        if !inspection.alerts.isEmpty {
+            report.findingCount += 1
+            if report.findings.count < findingSampleLimit {
+                report.findings.append("\(file.url.path) — " + inspection.alerts.joined(separator: " "))
+            }
+        }
+    }
+
     private static func inspectFile(_ url: URL, hashes: ThreatHashes?, limit: Int64,
-                                    mounts: LocalFilesystem.Mounts?, account: (Int) -> Void) throws -> Inspection {
+                                    mounts: LocalFilesystem.Mounts?, expectedIdentity: FileIdentity? = nil,
+                                    allowResidentCloud: Bool = false, account: (Int) -> Void) throws -> Inspection {
         var hash = SHA256()
         var header = Data()
-        let (metadata, quarantined) = try DiskLocalFile.stream(url, limit: limit, knownMounts: mounts) { chunk in
+        let (metadata, quarantined) = try DiskLocalFile.stream(url, limit: limit, knownMounts: mounts, expectedIdentity: expectedIdentity,
+                                                               allowResidentCloud: allowResidentCloud) { chunk in
             account(chunk.count)
             hash.update(data: chunk)
             if header.isEmpty { header = chunk.prefix(8) }

@@ -13,9 +13,27 @@ public struct LocalVolume: Identifiable, Sendable {
     public let capacityBytes: Int64?
     /// An unambiguous filesystem UUID when macOS supplies one. A path is never a persistent identifier.
     public let persistentID: String?
+
+    public let mountedIdentity: String?
 }
 
 public enum LocalVolumes {
+    public static func analysisRoots(for volumes: [LocalVolume]) throws -> [LocalVolume] {
+        guard let data = volumes.first(where: { $0.isStartup && $0.url.path == startupDataPath }) else { return volumes }
+        var result = volumes
+        var seen = Set(volumes.compactMap(\.mountedIdentity))
+        for mount in try LocalFilesystem.mountTable() where isLocalDisk(mount) {
+            guard mount.path == "/" || mount.path.hasPrefix("/System/Volumes/") || mount.path == "/Volumes/Recovery",
+                  seen.insert(mount.identity).inserted else { continue }
+            let url = URL(fileURLWithPath: mount.path, isDirectory: true)
+            let name = mount.path == "/" ? "Sistema do macOS" : url.lastPathComponent
+            result.append(LocalVolume(id: "system:" + mount.identity, name: data.name + " · " + name,
+                                      url: url, isInternal: data.isInternal, locationIsKnown: data.locationIsKnown,
+                                      isStartup: false, capacityBytes: mount.capacityBytes, persistentID: nil,
+                                      mountedIdentity: mount.identity))
+        }
+        return result
+    }
     private typealias Mount = LocalFilesystem.MountedFilesystem
     private static let startupDataPath = "/System/Volumes/Data"
     private static let resourceKeys: Set<URLResourceKey> = [
@@ -86,7 +104,7 @@ public enum LocalVolumes {
             return LocalVolume(id: uuid.map { "volume:\($0):\(mount.identity)" } ?? "mount:\(mount.identity):\(mount.source):\(mount.path)",
                                name: name, url: url, isInternal: info.isInternal == true,
                                locationIsKnown: info.isInternal != nil, isStartup: isStartup,
-                               capacityBytes: info.capacity ?? mount.capacityBytes, persistentID: uuid)
+                               capacityBytes: info.capacity ?? mount.capacityBytes, persistentID: uuid, mountedIdentity: mount.identity)
         }.sorted {
             if $0.isStartup != $1.isStartup { return $0.isStartup }
             if $0.isInternal != $1.isInternal { return $0.isInternal }

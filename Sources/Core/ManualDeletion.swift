@@ -83,7 +83,7 @@ public enum ManualDeletion {
         "docker.raw", "docker.qcow2", "vm.raw", "vm.img", "disk.img", "disk.raw"
     ]
 
-    private static func protectedPath(_ url: URL) -> Bool {
+    static func protectedPath(_ url: URL) -> Bool {
         let components = url.pathComponents.map { $0.precomposedStringWithCanonicalMapping.lowercased() }
         guard let name = components.last else { return true }
         return knownDiskNames.contains(name)

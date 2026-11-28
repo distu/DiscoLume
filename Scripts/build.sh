@@ -2,8 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$PWD"
-mkdir -p out
-stage="$(mktemp -d "$root/out/build.XXXXXX")"
+output="${DISCOLUME_BUILD_OUTPUT:-$root/out}"
+mkdir -p "$output"
+stage="$(mktemp -d "$output/build.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 bundle="$stage/DiscoLume.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources" "$stage/DiscoLume.iconset"
@@ -28,9 +29,9 @@ cp Resources/Info.plist "$bundle/Contents/"
 codesign --force --sign - --timestamp=none --options runtime --entitlements Resources/DiscoLume.entitlements "$bundle"
 Scripts/verify.sh "$bundle"
 # Move the previous generated build aside until the replacement is ready.
-if [ -e out/DiscoLume.app ]; then mv out/DiscoLume.app "$stage/previous.app"; fi
-if ! mv "$bundle" out/DiscoLume.app; then
-    if [ -d "$stage/previous.app" ]; then mv "$stage/previous.app" out/DiscoLume.app; fi
+if [ -e "$output/DiscoLume.app" ]; then mv "$output/DiscoLume.app" "$stage/previous.app"; fi
+if ! mv "$bundle" "$output/DiscoLume.app"; then
+    if [ -d "$stage/previous.app" ]; then mv "$stage/previous.app" "$output/DiscoLume.app"; fi
     exit 1
 fi
-echo "out/DiscoLume.app"
+echo "$output/DiscoLume.app"

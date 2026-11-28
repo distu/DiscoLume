@@ -206,11 +206,15 @@ enum LocalFilesystem {
             let source = string(from: entry.f_mntfromname) ?? ""
             let filesystem = string(from: entry.f_fstypename) ?? ""
             let (bytes, overflow) = entry.f_blocks.multipliedReportingOverflow(by: UInt64(entry.f_bsize))
-            let id = entry.f_fsid.val
             return MountedFilesystem(path: path, source: source, filesystem: filesystem,
-                                     identity: "\(id.0):\(id.1)", flags: entry.f_flags,
+                                     identity: mountIdentity(entry), flags: entry.f_flags,
                                      capacityBytes: overflow || bytes == 0 ? nil : Int64(exactly: bytes))
         }
+    }
+
+    private static func mountIdentity(_ mount: statfs) -> String {
+        let id = mount.f_fsid.val
+        return "\(id.0):\(id.1)"
     }
 
     private static func string<T>(from value: T) -> String? {
@@ -226,7 +230,8 @@ enum LocalFilesystem {
                       remoteOrAutomounted: Set(entries.filter { !$0.isLocal }.map { Mounts.pathKey($0.path) }))
     }
 
-    static func openDirectory(_ input: URL, mounts: Mounts) throws -> Directory {
+    static func openDirectory(_ input: URL, mounts: Mounts, expectedMountIdentity: String? = nil,
+                              includeResidentDirectories: Bool = false) throws -> Directory {
         guard input.isFileURL, input.host.map({ $0.isEmpty || $0 == "localhost" }) ?? true,
               input.path.hasPrefix("/"), !input.path.utf8.contains(0),
               !input.pathComponents.contains("..") else { throw ScanError.invalidRoot }
@@ -234,7 +239,8 @@ enum LocalFilesystem {
         for component in input.pathComponents.dropFirst() where component != "." {
             try Task.checkCancellation()
             path.appendPathComponent(component, isDirectory: true)
-            guard !mounts.remoteOrAutomounted.contains(Mounts.pathKey(path.path)), !isManagedCloud(path), !isPackage(path) else {
+            guard !mounts.remoteOrAutomounted.contains(Mounts.pathKey(path.path)),
+                  includeResidentDirectories || (!isManagedCloud(path) && !isPackage(path)) else {
                 throw ScanError.excludedLocation(path.path)
             }
         }
@@ -243,7 +249,7 @@ enum LocalFilesystem {
         guard fd >= 0 else { throw ScanError.filesystem(path.path, errno) }
         do {
             var metadata = stat()
-            try checkLocal(fd, url: path)
+            try checkLocal(fd, url: path, expectedMountIdentity: expectedMountIdentity)
             guard fstat(fd, &metadata) == 0 else { throw ScanError.filesystem(path.path, errno) }
             guard !isDataless(metadata) else { throw ScanError.excludedLocation(path.path) }
             return Directory(url: path, fd: fd, metadata: metadata)
@@ -261,11 +267,14 @@ enum LocalFilesystem {
         return metadata
     }
 
-    static func checkLocal(_ fd: Int32, url: URL) throws {
+    static func checkLocal(_ fd: Int32, url: URL, expectedMountIdentity: String? = nil) throws {
         var mount = statfs()
         guard fstatfs(fd, &mount) == 0 else { throw ScanError.filesystem(url.path, errno) }
         guard mount.f_flags & UInt32(MNT_LOCAL) != 0, mount.f_flags & UInt32(MNT_AUTOMOUNTED) == 0 else {
             throw ScanError.excludedLocation(url.path)
+        }
+        if let expectedMountIdentity, mountIdentity(mount) != expectedMountIdentity {
+            throw ScanError.excludedLocation("O volume montado mudou ou foi desconectado: \(url.path)")
         }
     }
 

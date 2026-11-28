@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Darwin
 import DiskCore
 
 @main
@@ -22,21 +23,19 @@ private enum Palette {
 @MainActor
 final class AppModel: ObservableObject {
     @Published var report: ScanReport?
-    @Published var path: [DiskEntry] = [] {
-        didSet {
-            if path.last?.id != oldValue.last?.id { cancelSweep(); sweepResult = nil }
-        }
-    }
+    @Published var path: [DiskEntry] = []
     @Published var selected: DiskEntry?
     @Published var progress: ScanProgress?
     @Published var scanning = false
     @Published var error: String?
     @Published var query = "" { didSet { filePage = 0; updateFileSearch() } }
-    @Published var fileIndex: [DiskEntry] = [] { didSet { updateFileSearch() } }
-    @Published var filteredFiles: [DiskEntry] = []
-    @Published var filePage = 0
-    @Published var directoryPage = 0
-    @Published var markedFiles: Set<URL> = []
+    @Published var largest: [DiskEntry] = []
+    @Published var filesCount = 0
+    @Published var filePage = 0 { didSet { if filePage != oldValue { updateFileSearch() } } }
+    @Published var directoryPage = 0 { didSet { if directoryPage != oldValue { loadDirectoryPage() } } }
+    @Published var directoryCount = 0
+    @Published var mapEntries: [DiskEntry] = []
+    @Published var markedFiles: [URL: DiskEntry] = [:]
     @Published var showDeleteReview = false
     @Published var confirmDelete = false
     @Published var deleting = false
@@ -47,17 +46,27 @@ final class AppModel: ObservableObject {
     @Published var cleaning = false
     @Published var danglingOnly = false
     @Published var sweeping = false
-    @Published var sweepProgress = (0, 0)
-    @Published var sweepResult: ThreatSweep?
+    @Published var sweepProgress = ("", 0)
+    @Published var volumeResults: [VolumeSecurityResult] = []
+    @Published var securityNotices: [String] = []
+    @Published var discovering = false
+    @Published var cleanupProgress = ("", 0)
+    @Published var cleanupReport: MacCleanupReport?
+    @Published var cleanupNotices: [String] = []
     @Published var candidates: [CleanupCandidate] = []
     @Published var pendingCleanup: CleanupCandidate?
     @Published var review: [String]?
     @Published var reviewing = false
     @Published var hashes: ThreatHashes? {
-        didSet { cancelSweep(); sweepResult = nil; reviewID = UUID(); reviewing = false; review = nil }
+        didSet { cancelSweep(); volumeResults = []; reviewID = UUID(); reviewing = false; review = nil }
     }
     @Published var docker: DockerInventoryReport?
     @Published var tab = 0
+    private var fullIndex: FullDiskIndex?
+    private var directoryID = UUID()
+    private var directoryTask: Task<Void, Never>?
+    private var cleanupTask: Task<Void, Never>?
+    private var cleanupID = UUID()
     private var scanTask: Task<Void, Never>?
     private var sweepTask: Task<Void, Never>?
     private var sweepID = UUID()
@@ -81,61 +90,54 @@ final class AppModel: ObservableObject {
         scan(url)
     }
 
-    func scan(_ url: URL, grant: URL? = nil) { scan(url, grant: grant, preserve: nil) }
-    func refresh() { if let root = report?.root.url { scan(root, grant: nil, preserve: current?.url) } }
-    private func scan(_ url: URL, grant: URL?, preserve: URL?) {
+    private var activeMount: String?
+    func scan(_ url: URL, grant: URL? = nil, mount: String? = nil) { scan(url, grant: grant, preserve: nil, mount: mount) }
+    func refresh() { if let root = report?.root.url { scan(root, grant: nil, preserve: current?.url, mount: activeMount) } }
+    private func scan(_ url: URL, grant: URL?, preserve: URL?, mount: String?) {
         guard !deleting && !cleaning else { return }
+        activeMount = mount
         let authority = grant ?? (report?.root.url == url ? scopedURL : nil) ?? url
         let newScope = authority.startAccessingSecurityScopedResource() ? authority : nil
         scanTask?.cancel()
-        cancelSweep(); sweepResult = nil
-        let id = UUID(); scanID = id
+        let id = UUID(); scanID = id; directoryID = UUID(); directoryTask?.cancel(); searchID = UUID(); searchTask?.cancel()
         scopedURL?.stopAccessingSecurityScopedResource()
         scopedURL = newScope
-        report = nil; path = []; selected = nil; markedFiles = []; review = nil; reviewing = false; reviewID = UUID(); candidates = []; cleanupSelected = []; cleanupResults = []; fileIndex = []; filePage = 0; directoryPage = 0; progress = nil
+        report = nil; path = []; selected = nil; markedFiles = [:]; fullIndex = nil; largest = []; filesCount = 0; mapEntries = []; directoryCount = 0; review = nil; reviewing = false; reviewID = UUID(); filePage = 0; directoryPage = 0; progress = nil
         scanning = true; tab = 0
         scanTask = Task {
             do {
-                let result = try await DiskScanner.scan(root: url) { update in
+                let index = try await FullDiskIndex.scan(root: url, expectedMountIdentity: mount) { update in
                     Task { @MainActor in if self.scanID == id { self.progress = update } }
                 }
                 try Task.checkCancellation()
-                guard scanID == id else { return }
-                let preparation = Task.detached { () throws -> ([DiskEntry], [CleanupCandidate]) in
-                    var files: [DiskEntry] = []
-                    func visit(_ item: DiskEntry) throws {
-                        try Task.checkCancellation()
-                        if item.kind == .file { files.append(item) }
-                        for child in item.children { try visit(child) }
-                    }
-                    try visit(result.root)
-                    let sorted = files.sorted { $0.allocatedBytes > $1.allocatedBytes }
-                    try Task.checkCancellation()
-                    return (sorted, QuickCleanup.preview(report: result))
+                let work = Task.detached { () -> (ScanReport, Int) in
+                    let result = try index.report(for: url)
+                    return (result, try index.childrenCount(of: url))
                 }
-                let (index, suggestions) = try await withTaskCancellationHandler {
-                    try await preparation.value
-                } onCancel: { preparation.cancel() }
+                let initial = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
                 try Task.checkCancellation()
                 guard scanID == id else { return }
-                fileIndex = index
-                report = result
-                var restored = [result.root]
-                if let target = preserve {
-                    while restored.last?.url != target, let parent = restored.last,
-                          let child = parent.children.first(where: { $0.kind == .directory && (target == $0.url || target.path.hasPrefix($0.url.path + "/")) }) {
-                        restored.append(child)
-                    }
+                fullIndex = index
+                report = initial.0
+                path = [initial.0.root]
+                mapEntries = Array(initial.0.root.children.prefix(40))
+                directoryCount = initial.1
+                updateFileSearch()
+                if let target = preserve, target != url {
+                    await restorePath(to: target, root: url, index: index)
                 }
-                path = restored
-                candidates = suggestions
+                try Task.checkCancellation()
+                guard scanID == id else { return }
                 scanning = false
             } catch is CancellationError {
                 guard scanID == id else { return }
                 scanning = false; progress = nil
             } catch {
                 guard scanID == id else { return }
-                scanning = false; self.error = error.localizedDescription
+                scanning = false
+                if case ScanError.filesystem(_, let code) = error, code == EACCES || code == EPERM {
+                    self.error = error.localizedDescription + "\n\nSe o macOS bloqueou o acesso, confira Ajustes do Sistema > Privacidade e Segurança > Acesso Total ao Disco, permita o DiscoLume e tente novamente."
+                } else { self.error = error.localizedDescription }
             }
         }
     }
@@ -143,14 +145,51 @@ final class AppModel: ObservableObject {
     func cancel() { scanTask?.cancel() }
     func open(_ entry: DiskEntry) {
         select(entry)
-        if entry.kind == .directory && current?.id != entry.id { path.append(entry); directoryPage = 0 }
+        guard entry.kind == .directory, current?.id != entry.id else { return }
+        path.append(entry); directoryPage = 0; loadDirectoryPage()
     }
     func select(_ entry: DiskEntry) { selected = entry; review = nil; reviewing = false; reviewID = UUID() }
-    func go(to index: Int) { path = Array(path.prefix(index + 1)); selected = nil; review = nil; reviewing = false; reviewID = UUID(); directoryPage = 0 }
+    func go(to index: Int) { path = Array(path.prefix(index + 1)); selected = nil; review = nil; reviewing = false; reviewID = UUID(); directoryPage = 0; loadDirectoryPage() }
     var current: DiskEntry? { path.last }
-    var markedEntries: [DiskEntry] { fileIndex.filter { markedFiles.contains($0.url) && ManualDeletion.canDelete($0) } }
+    private func restorePath(to target: URL, root: URL, index: FullDiskIndex) async {
+        let work = Task.detached { try index.ancestry(of: target) }
+        do {
+            let ancestors = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+            try Task.checkCancellation()
+            guard fullIndex === index, ancestors.first?.url == root, !ancestors.isEmpty else { return }
+            path = ancestors
+            loadDirectoryPage()
+        } catch is CancellationError { return }
+        catch { self.error = error.localizedDescription }
+    }
+    func loadDirectoryPage() {
+        directoryTask?.cancel()
+        guard let index = fullIndex, let url = current?.url else { return }
+        let id = UUID(); directoryID = id; let page = directoryPage
+        directoryTask = Task {
+            do {
+                let work = Task.detached { () -> (ScanReport, ScanReport, Int) in
+                    (try index.report(for: url, offset: page * 50, limit: 50), try index.report(for: url, offset: 0, limit: 40), try index.childrenCount(of: url))
+                }
+                let (pageReport, firstReport, count) = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+                try Task.checkCancellation()
+                guard directoryID == id, current?.url == url else { return }
+                path[path.count - 1] = pageReport.root
+                mapEntries = firstReport.root.children; directoryCount = count
+            } catch is CancellationError { return }
+            catch { if directoryID == id { self.error = error.localizedDescription } }
+        }
+    }
+    func displayName(_ entry: DiskEntry) -> String {
+        if report?.root.url.path == "/System/Volumes/Data" {
+            if entry.url.path == "/System/Volumes/Data" { return "Disco de inicialização — Dados" }
+            if entry.url.path == "/" { return "Sistema do macOS" }
+        }
+        return entry.name
+    }
+    var markedEntries: [DiskEntry] { markedFiles.values.sorted { $0.url.path < $1.url.path } }
     func marking(_ entry: DiskEntry) -> Binding<Bool> {
-        Binding(get: { self.markedFiles.contains(entry.url) }, set: { if $0 { self.markedFiles.insert(entry.url) } else { self.markedFiles.remove(entry.url) } })
+        Binding(get: { self.markedFiles[entry.url] != nil }, set: { if $0 { self.markedFiles[entry.url] = entry } else { self.markedFiles.removeValue(forKey: entry.url) } })
     }
     func openCurrentInFinder() {
         guard let url = current?.url, isLocal(url, directory: true) else { error = "A pasta local não está mais disponível."; return }
@@ -166,7 +205,7 @@ final class AppModel: ObservableObject {
     }
     func deleteMarked() {
         let entries = markedEntries
-        guard !entries.isEmpty, !deleting else { return }
+        guard !entries.isEmpty, !deleting, !cleaning else { return }
         deleting = true; deleteResults = []
         Task {
             let results = await Task.detached { entries.map { entry -> (URL, String, Bool) in
@@ -175,7 +214,7 @@ final class AppModel: ObservableObject {
             } }.value
             for (url, message, success) in results {
                 deleteResults.append(message)
-                if success { markedFiles.remove(url) }
+                if success { markedFiles.removeValue(forKey: url) }
             }
             deleting = false
             if results.contains(where: { $0.2 }) { refresh() }
@@ -183,29 +222,29 @@ final class AppModel: ObservableObject {
     }
     func updateFileSearch() {
         searchTask?.cancel()
+        guard let index = fullIndex else { largest = []; filesCount = 0; return }
         let id = UUID(); searchID = id
-        let index = fileIndex, term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines), page = filePage
         searchTask = Task {
-            let work = Task.detached { () -> [DiskEntry] in
-                guard !term.isEmpty else { return index }
-                var matches: [DiskEntry] = []
-                for item in index {
-                    if Task.isCancelled { return [] }
-                    if item.name.localizedCaseInsensitiveContains(term) || item.url.path.localizedCaseInsensitiveContains(term) { matches.append(item) }
-                }
-                return matches
-            }
-            let results = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
-            if !Task.isCancelled && searchID == id { filteredFiles = results }
+            do {
+                try await Task.sleep(nanoseconds: 300_000_000)
+                let work = Task.detached { (try index.largest(query: term, offset: page * 50, limit: 50), try index.filesCount(query: term)) }
+                let (results, count) = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+                try Task.checkCancellation()
+                if searchID == id { largest = results; filesCount = count }
+            } catch is CancellationError { return }
+            catch { if searchID == id { self.error = error.localizedDescription } }
         }
     }
-    var largest: [DiskEntry] { Array(filteredFiles.dropFirst(filePage * 50).prefix(50)) }
     func trashSelected() { trashItems(candidates.filter { cleanupSelected.contains($0.url) }) }
     func trash(_ candidate: CleanupCandidate) { trashItems([candidate]) }
     private func trashItems(_ items: [CleanupCandidate]) {
-        guard !items.isEmpty, !cleaning else { return }
-        cleaning = true; cleanupResults = []
+        guard !items.isEmpty, !cleaning, !deleting, !discovering else { return }
+        let session: MacAccessSession
+        do { session = try MacAccessSession.begin() } catch { self.error = error.localizedDescription; return }
+        cleaning = true; cleanupResults = []; cleanupNotices = session.notices
         Task {
+            defer { session.finish() }
             let results = await Task.detached { () -> [(CleanupCandidate, String, Bool)] in
                 items.map { item in
                     do {
@@ -235,21 +274,50 @@ final class AppModel: ObservableObject {
             }
         }
     }
-    func cancelSweep() { sweepTask?.cancel(); sweepID = UUID(); sweeping = false }
+    func showTab(_ index: Int) {
+        tab = index
+        if index == 1 || index == 3 { discoverCleanup() }
+    }
+    func discoverCleanup() {
+        guard !discovering && !cleaning else { return }
+        let session: MacAccessSession
+        do { session = try MacAccessSession.begin() } catch { self.error = error.localizedDescription; return }
+        discovering = true; cleanupSelected = []; candidates = []; cleanupReport = nil; cleanupNotices = session.notices; cleanupProgress = ("", 0)
+        let id = UUID(); cleanupID = id
+        cleanupTask = Task {
+            defer { session.finish() }
+            do {
+                let result = try await QuickCleanup.discoverOnMac(volumes: session.volumes) { name, count in
+                    Task { @MainActor in if self.cleanupID == id { self.cleanupProgress = (name, count) } }
+                }
+                guard cleanupID == id else { return }
+                cleanupReport = result; candidates = result.candidates; discovering = false
+            } catch is CancellationError {
+                if cleanupID == id { discovering = false; cleanupNotices.append("Busca cancelada; as sugestões incompletas não foram exibidas.") }
+            } catch {
+                if cleanupID == id { discovering = false; cleanupNotices.append(error.localizedDescription) }
+            }
+        }
+    }
+    func cancelCleanupDiscovery() { cleanupTask?.cancel() }
+    func cancelSweep() { sweepTask?.cancel() }
     func startSweep() {
-        guard let root = current else { return }
-        cancelSweep(); sweepResult = nil; sweepProgress = (0, 0); sweeping = true
+        guard !sweeping else { return }
+        let session: MacAccessSession
+        do { session = try MacAccessSession.begin() } catch { self.error = error.localizedDescription; return }
+        volumeResults = []; securityNotices = session.notices; sweepProgress = ("", 0); sweeping = true
         let id = UUID(); sweepID = id; let list = hashes
         sweepTask = Task {
+            defer { session.finish() }
             do {
-                let result = try await LocalReview.sweep(root, hashes: list) { processed, total in
-                    Task { @MainActor in if self.sweepID == id { self.sweepProgress = (processed, total) } }
+                let result = try await MacSecurityReview.run(volumes: session.volumes, hashes: list) { name, processed in
+                    Task { @MainActor in if self.sweepID == id { self.sweepProgress = (name, processed) } }
                 }
-                if sweepID == id { sweepResult = result; sweeping = false }
+                if sweepID == id { volumeResults = result; sweeping = false }
             } catch is CancellationError {
-                if sweepID == id { sweeping = false }
+                if sweepID == id { sweeping = false; securityNotices.append("Verificação cancelada; os resultados incompletos não foram exibidos.") }
             } catch {
-                if sweepID == id { sweeping = false; self.error = error.localizedDescription }
+                if sweepID == id { sweeping = false; securityNotices.append(error.localizedDescription) }
             }
         }
     }
@@ -290,11 +358,11 @@ struct ContentView: View {
                 header
                 Divider().opacity(0.5)
                 Group {
-                    if model.scanning { scanningView }
+                    if model.scanning && model.tab == 0 { scanningView }
                     else if model.tab == 2 { dockerView }
                     else if model.tab == 3 { securityView }
-                    else if model.report == nil { emptyView }
                     else if model.tab == 1 { cleanupView }
+                    else if model.report == nil { emptyView }
                     else { explorer }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
@@ -331,7 +399,7 @@ struct ContentView: View {
             nav("Limpeza rápida", icon: "sparkles", index: 1)
             nav("Docker offline", icon: "shippingbox", index: 2)
             nav("Revisão de segurança", icon: "shield", index: 3)
-            VolumeSidebar { scanURL, authorizedURL in model.scan(scanURL, grant: authorizedURL) }.padding(.top, 14)
+            VolumeSidebar { volume, authorizedURL in model.scan(volume.url, grant: authorizedURL, mount: volume.mountedIdentity) }.padding(.top, 14)
             Spacer(minLength: 16)
             HStack(alignment: .top, spacing: 9) {
                 Image(systemName: "lock.shield").foregroundStyle(Palette.accent)
@@ -343,7 +411,7 @@ struct ContentView: View {
         .background(Color(red: 0.93, green: 0.92, blue: 0.88))
     }
     private func nav(_ title: String, icon: String, index: Int) -> some View {
-        Button { model.tab = index } label: {
+        Button { model.showTab(index) } label: {
             HStack(spacing: 11) { Image(systemName: icon).frame(width: 18); Text(title); Spacer() }
                 .font(.system(size: 13, weight: model.tab == index ? .semibold : .medium))
                 .padding(.horizontal, 12).padding(.vertical, 11)
@@ -355,13 +423,15 @@ struct ContentView: View {
         HStack {
             VStack(alignment: .leading, spacing: 4) {
                 Text(model.tab == 1 ? "Limpeza rápida" : model.tab == 2 ? "Docker offline" : model.tab == 3 ? "Revisão de segurança" : "Visão geral").font(.system(size: 23, weight: .bold)).tracking(-0.5)
-                Text(model.tab == 2 ? "Um retrato para revisar, sem conectar ao Docker." : model.tab == 3 ? "Sinais locais na pasta selecionada." : "Entenda o que ocupa seu espaço.").font(.system(size: 12)).foregroundStyle(Palette.muted)
+                Text(model.tab == 2 ? "Um retrato para revisar, sem conectar ao Docker." : model.tab == 0 ? "Entenda o que ocupa seu espaço." : "Todos os discos locais montados.").font(.system(size: 12)).foregroundStyle(Palette.muted)
             }
             Spacer()
-            if model.report != nil {
+            if model.tab == 0, model.report != nil {
                 Button { model.refresh() } label: { Image(systemName: "arrow.clockwise") }.help("Atualizar análise")
             }
-            Button(action: model.chooseFolder) { Label("Escolher pasta", systemImage: "plus") }.buttonStyle(AccentButton())
+            if model.tab == 0 {
+                Button(action: model.chooseFolder) { Label("Escolher pasta", systemImage: "plus") }.buttonStyle(AccentButton())
+            }
         }.padding(.horizontal, 30).padding(.vertical, 19)
     }
     private var scanningView: some View {
@@ -399,7 +469,7 @@ struct ContentView: View {
                     if let current = model.current {
                         HStack(alignment: .lastTextBaseline) {
                             VStack(alignment: .leading, spacing: 5) {
-                                Text(current.name).font(.system(size: 30, weight: .bold)).lineLimit(1)
+                                Text(model.displayName(current)).font(.system(size: 30, weight: .bold)).lineLimit(1)
                                 Text(current.url.path).font(.caption).foregroundStyle(Palette.muted).lineLimit(1).truncationMode(.middle)
                             }
                             Spacer()
@@ -407,33 +477,40 @@ struct ContentView: View {
                             VStack(alignment: .trailing) { Text(bytes(current.allocatedBytes)).font(.system(size: 25, weight: .bold)); Text("ESPAÇO ALOCADO").font(.system(size: 9, weight: .bold)).tracking(1).foregroundStyle(Palette.muted) }
                         }
                         if let report = model.report, !report.isComplete || !report.issues.isEmpty {
-                            Label("Análise parcial: \(report.issues.count) ocorrência(s). Os tamanhos podem estar incompletos.", systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
-                            ForEach(report.issues.prefix(3)) { issue in Text("\(issue.url.path): \(issue.message)").font(.caption2).foregroundStyle(Palette.muted).textSelection(.enabled) }
+                            Label("Análise parcial: \(report.issueCount) ocorrência(s). Os tamanhos podem estar incompletos.", systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+                            Text("Se o macOS bloqueou arquivos, confira Ajustes do Sistema > Privacidade e Segurança > Acesso Total ao Disco e permita o DiscoLume. Depois, atualize a análise.").font(.caption).foregroundStyle(Palette.muted)
+                            DisclosureGroup("Ver ocorrências (\(report.issues.count) de \(report.issueCount))") {
+                                LazyVStack(alignment: .leading) {
+                                    ForEach(Array(report.issues.enumerated()), id: \.offset) { _, issue in
+                                        Text("\(issue.url.path) — \(issue.message)").font(.caption2).textSelection(.enabled)
+                                    }
+                                }
+                            }
                         }
                         Text("MAPA DE ESPAÇO").font(.system(size: 10, weight: .bold)).tracking(1.3).foregroundStyle(Palette.muted)
                         if current.children.isEmpty {
                             ContentUnavailableView("Sem itens para mostrar", systemImage: "square.grid.2x2", description: Text("Esta pasta está vazia ou não pôde ser examinada."))
                                 .frame(height: 210)
                         } else {
-                            Treemap(entries: current.children, onSelect: model.select, onOpen: model.open).frame(height: 270)
+                            Treemap(entries: model.mapEntries, totalBytes: current.allocatedBytes, displayName: model.displayName, onSelect: model.select, onOpen: model.open).frame(height: 270)
                                 .id(current.id).transition(.opacity.combined(with: .scale(scale: 0.98))).animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: current.id)
                             Text("Clique em uma pasta para abri-la ou em um arquivo para ver detalhes. O mapa reúne os 40 maiores itens; os demais aparecem em Outros.").font(.caption).foregroundStyle(Palette.muted)
                         }
                         HStack { Spacer(); Button("Revisar \(model.markedFiles.count) arquivo(s) para excluir") { model.showDeleteReview = true }.disabled(model.markedFiles.isEmpty || model.deleting) }
                         Text("Itens nesta pasta").font(.headline)
                         let children = current.children
-                        ForEach(Array(children.dropFirst(model.directoryPage * 50).prefix(50))) { entry in
+                        ForEach(children) { entry in
                             HStack {
                             if ManualDeletion.canDelete(entry) { Toggle("Marcar \(entry.name)", isOn: model.marking(entry)).labelsHidden() }
                             Button { model.open(entry) } label: {
-                                HStack { Image(systemName: entry.kind == .directory ? "folder" : "doc"); Text(entry.name).lineLimit(1); Spacer(); Text(bytes(entry.allocatedBytes)); if entry.kind == .directory { Image(systemName: "chevron.right") } }.padding(.vertical, 5).contentShape(Rectangle())
+                                HStack { Image(systemName: entry.kind == .directory ? "folder" : "doc"); Text(model.displayName(entry)).lineLimit(1); Spacer(); Text(bytes(entry.allocatedBytes)); if entry.kind == .directory { Image(systemName: "chevron.right") } }.padding(.vertical, 5).contentShape(Rectangle())
                             }.buttonStyle(.plain)
                             }
                         }
                         HStack {
                             Button("Anterior") { model.directoryPage -= 1 }.disabled(model.directoryPage == 0)
-                            Text("Página \(model.directoryPage + 1) · \(children.count) itens").font(.caption).foregroundStyle(Palette.muted)
-                            Button("Próxima") { model.directoryPage += 1 }.disabled((model.directoryPage + 1) * 50 >= children.count)
+                            Text("Página \(model.directoryPage + 1) · \(model.directoryCount) itens").font(.caption).foregroundStyle(Palette.muted)
+                            Button("Próxima") { model.directoryPage += 1 }.disabled((model.directoryPage + 1) * 50 >= model.directoryCount)
                         }
                         HStack {
                             VStack(alignment: .leading, spacing: 3) { Text("Maiores arquivos").font(.headline); Text("Ordenados por espaço alocado").font(.caption).foregroundStyle(Palette.muted) }
@@ -455,8 +532,8 @@ struct ContentView: View {
                         }
                         HStack {
                             Button("Anterior") { model.filePage -= 1 }.disabled(model.filePage == 0)
-                            Text("Página \(model.filePage + 1) · \(model.filteredFiles.count) arquivos").font(.caption).foregroundStyle(Palette.muted)
-                            Button("Próxima") { model.filePage += 1 }.disabled((model.filePage + 1) * 50 >= model.filteredFiles.count)
+                            Text("Página \(model.filePage + 1) · \(model.filesCount) arquivos").font(.caption).foregroundStyle(Palette.muted)
+                            Button("Próxima") { model.filePage += 1 }.disabled((model.filePage + 1) * 50 >= model.filesCount)
                         }
                     }
                 }.padding(28)
@@ -469,7 +546,7 @@ struct ContentView: View {
             HStack(spacing: 5) {
                 ForEach(Array(model.path.enumerated()), id: \.offset) { index, entry in
                     if index > 0 { Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(Palette.muted) }
-                    Button(entry.name) { model.go(to: index) }.buttonStyle(.plain).font(.caption.weight(index == model.path.count - 1 ? .bold : .medium)).foregroundStyle(index == model.path.count - 1 ? Palette.ink : Palette.muted)
+                    Button(model.displayName(entry)) { model.go(to: index) }.buttonStyle(.plain).font(.caption.weight(index == model.path.count - 1 ? .bold : .medium)).foregroundStyle(index == model.path.count - 1 ? Palette.ink : Palette.muted)
                 }
             }
         }
@@ -479,7 +556,7 @@ struct ContentView: View {
             Text("DETALHES").font(.system(size: 10, weight: .bold)).tracking(1.3).foregroundStyle(Palette.muted)
             if let entry = model.selected {
                 Image(systemName: entry.kind == .directory ? "folder.fill" : "doc.fill").font(.system(size: 30)).foregroundStyle(Palette.accent).padding(.top, 8)
-                Text(entry.name).font(.headline).textSelection(.enabled)
+                Text(model.displayName(entry)).font(.headline).textSelection(.enabled)
                 Text(entry.url.path).font(.caption).foregroundStyle(Palette.muted).textSelection(.enabled)
                 Divider()
                 detailRow("Alocado", bytes(entry.allocatedBytes))
@@ -513,7 +590,7 @@ struct ContentView: View {
             Text("Confira cada caminho. Os arquivos serão excluídos diretamente, sem passar pela Lixeira; esta ação não pode ser desfeita.").foregroundStyle(Palette.muted)
             ScrollView { VStack(alignment: .leading, spacing: 10) {
                 ForEach(model.markedEntries) { entry in
-                    HStack(alignment: .top) { Text(entry.url.path).textSelection(.enabled); Spacer(); Button("Remover da seleção") { model.markedFiles.remove(entry.url) } }.font(.callout)
+                    HStack(alignment: .top) { Text(entry.url.path).textSelection(.enabled); Spacer(); Button("Remover da seleção") { model.markedFiles.removeValue(forKey: entry.url) } }.font(.callout)
                     Divider()
                 }
                 ForEach(Array(model.deleteResults.enumerated()), id: \.offset) { _, result in Text(result).font(.callout).textSelection(.enabled) }
@@ -532,9 +609,15 @@ struct ContentView: View {
         ScrollView { VStack(alignment: .leading, spacing: 18) {
             Text("Uma revisão antes de limpar.").font(.system(size: 27, weight: .bold))
             Text("Estes itens são sugestões baseadas na análise. Revise cada caminho; nada é removido automaticamente.").foregroundStyle(Palette.muted)
-            if model.report == nil { Button("Escolher pasta", action: model.chooseFolder).buttonStyle(AccentButton()) }
-            else if model.candidates.isEmpty { ContentUnavailableView("Nenhuma sugestão encontrada", systemImage: "sparkles", description: Text("Isso não significa que não haja outros arquivos que você possa revisar.")) }
-            else {
+            HStack {
+                if model.discovering { ProgressView("Buscando sugestões · \(model.cleanupProgress.1) itens · \(model.cleanupProgress.0)"); Button("Cancelar busca") { model.cancelCleanupDiscovery() } }
+                else { Button("Atualizar sugestões") { model.discoverCleanup() }.disabled(model.cleaning) }
+                if let report = model.cleanupReport { Text("\(report.checkedLocations) locais · \(report.visitedEntries) itens · \(report.coverageIssueCount) ocorrências" + (report.isComplete ? "" : " · análise parcial")).font(.caption).foregroundStyle(Palette.muted) }
+            }
+            ForEach(Array((model.cleanupNotices + (model.cleanupReport?.issues ?? [])).enumerated()), id: \.offset) { _, issue in Label(issue, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange).textSelection(.enabled) }
+            if !model.cleanupNotices.isEmpty || !(model.cleanupReport?.issues.isEmpty ?? true) { permissionHelp }
+            if model.cleanupReport != nil && model.candidates.isEmpty { ContentUnavailableView("Nenhuma sugestão encontrada", systemImage: "sparkles", description: Text("Isso não significa que não haja outros arquivos que você possa revisar.")) }
+            else if !model.candidates.isEmpty {
                 HStack { Text("\(model.cleanupSelected.count) selecionado(s)").font(.caption); Spacer(); Button("Revisar selecionados") { model.confirmBulk = true }.disabled(model.cleanupSelected.isEmpty || model.cleaning) }
                 ForEach(model.candidates) { candidate in
                 HStack(alignment: .top, spacing: 14) {
@@ -547,33 +630,48 @@ struct ContentView: View {
             } }
             if model.cleaning { ProgressView("Movendo itens para o Lixo…") }
             ForEach(Array(model.cleanupResults.enumerated()), id: \.offset) { _, result in Text(result).font(.caption).textSelection(.enabled) }
-            if model.report != nil { Text("Os tamanhos são um retrato da última análise. Atualize-a após mover itens.").font(.caption).foregroundStyle(Palette.muted) }
+            if model.cleanupReport != nil { Text("Os tamanhos são um retrato da última análise. Atualize-a após mover itens.").font(.caption).foregroundStyle(Palette.muted) }
         }.padding(30) }
+    }
+    private var permissionHelp: some View {
+        Text("Se o macOS bloqueou arquivos, confira Ajustes do Sistema > Privacidade e Segurança > Acesso Total ao Disco, permita o DiscoLume e tente novamente.").font(.caption).foregroundStyle(Palette.muted)
     }
     private var securityView: some View {
         ScrollView { VStack(alignment: .leading, spacing: 16) {
-            Text("Revisar arquivos locais").font(.system(size: 27, weight: .bold))
-            Text("Examina sinais e hashes nos arquivos regulares da pasta atual. Esta revisão não substitui um antivírus e não garante que os arquivos sejam seguros.").foregroundStyle(Palette.muted)
-            if let folder = model.current {
-                Text("Pasta: \(folder.url.path)").font(.callout).textSelection(.enabled)
-                HStack {
-                    Button("Importar lista SHA-256…") { model.chooseHashes() }
-                    Text(model.hashes.map { "\($0.count) hashes carregados" } ?? "Sem lista importada").font(.caption).foregroundStyle(Palette.muted)
-                }
-                Text("Limites: arquivos de até 64 MiB, até 2 GiB lidos e 10 mil arquivos por revisão. Itens não examinados são informados no resultado.").font(.caption).foregroundStyle(Palette.muted)
-                if model.sweeping {
-                    ProgressView("\(model.sweepProgress.0) de \(model.sweepProgress.1) arquivos processados")
-                    Button("Cancelar revisão") { model.cancelSweep() }
-                } else {
-                    Button("Revisar esta pasta") { model.startSweep() }.buttonStyle(AccentButton())
-                }
-                if let result = model.sweepResult {
-                    Text(result.isPartial ? "Revisão parcial" : "Revisão concluída").font(.headline)
-                    Text("\(result.examined) examinados · \(result.skipped) ignorados · \(bytes(result.bytesRead)) lidos").font(.caption).foregroundStyle(Palette.muted)
-                    if result.findings.isEmpty { Text("Nenhum sinal encontrado nesta revisão limitada.") }
-                    ForEach(Array(result.findings.enumerated()), id: \.offset) { _, finding in Text(finding).textSelection(.enabled).padding(12).frame(maxWidth: .infinity, alignment: .leading).background(.white.opacity(0.7), in: RoundedRectangle(cornerRadius: 10)) }
-                }
-            } else { Button("Escolher pasta", action: model.chooseFolder).buttonStyle(AccentButton()) }
+            Text("Revisão de segurança").font(.system(size: 27, weight: .bold))
+            Text("Revise sugestões de limpeza e, quando quiser, examine sinais nos discos locais. Esta revisão não substitui um antivírus e não garante segurança.").foregroundStyle(Palette.muted)
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Limpeza segura").font(.headline)
+                if model.discovering { ProgressView("Buscando sugestões · \(model.cleanupProgress.1) itens · \(model.cleanupProgress.0)"); Button("Cancelar busca") { model.cancelCleanupDiscovery() } }
+                else if let report = model.cleanupReport {
+                    Text("\(model.candidates.count) sugestões · \(report.checkedLocations) locais · \(report.visitedEntries) itens · \(report.coverageIssueCount) ocorrências" + (report.isComplete ? "" : " · análise parcial"))
+                } else { Text("Ainda não foi possível concluir a busca de sugestões.") }
+                ForEach(Array((model.cleanupNotices + (model.cleanupReport?.issues ?? [])).enumerated()), id: \.offset) { _, issue in Text(issue).font(.caption).foregroundStyle(.orange).textSelection(.enabled) }
+                if !model.cleanupNotices.isEmpty || !(model.cleanupReport?.issues.isEmpty ?? true) { permissionHelp }
+                HStack { Button("Ver sugestões") { model.showTab(1) }; Button("Atualizar") { model.discoverCleanup() }.disabled(model.discovering || model.cleaning) }
+            }.padding(18).frame(maxWidth: .infinity, alignment: .leading).background(.white.opacity(0.7), in: RoundedRectangle(cornerRadius: 14))
+            Divider()
+            Text("Verificação de segurança dos discos").font(.headline)
+            Text("Lê o conteúdo dos arquivos locais acessíveis para verificar sinais e hashes. Pode demorar em discos grandes. O resultado informa as falhas de leitura.").font(.callout).foregroundStyle(Palette.muted)
+            HStack { Button("Importar lista SHA-256…") { model.chooseHashes() }.disabled(model.sweeping); Text(model.hashes.map { "\($0.count) hashes carregados" } ?? "Sem lista importada").font(.caption).foregroundStyle(Palette.muted) }
+            if model.sweeping {
+                ProgressView("\(model.sweepProgress.0) · \(model.sweepProgress.1) itens processados")
+                Button("Cancelar verificação") { model.cancelSweep() }
+            } else { Button("Verificar segurança dos discos") { model.startSweep() }.buttonStyle(AccentButton()) }
+            if !model.securityNotices.isEmpty || model.volumeResults.contains(where: { !$0.issues.isEmpty }) { permissionHelp }
+            ForEach(Array(model.securityNotices.enumerated()), id: \.offset) { _, notice in Text(notice).font(.caption).foregroundStyle(.orange).textSelection(.enabled) }
+            ForEach(Array(model.volumeResults.enumerated()), id: \.offset) { _, result in
+                VStack(alignment: .leading, spacing: 7) {
+                    Text(result.name).font(.headline)
+                    if let sweep = result.sweep {
+                        Text("\(sweep.examined) examinados · \(sweep.skipped) ignorados · \(bytes(sweep.bytesRead)) lidos" + (sweep.isPartial ? " · parcial" : ""))
+                        if sweep.findingCount == 0 { Text("Nenhum sinal encontrado nesta revisão limitada.").font(.caption) }
+                        else { Text("\(sweep.findingCount) sinais · \(sweep.findings.count) exibidos").font(.caption) }
+                        ForEach(Array(sweep.findings.enumerated()), id: \.offset) { _, finding in Text(finding).font(.caption).textSelection(.enabled) }
+                    } else { Text("Volume não examinado.").font(.caption) }
+                    ForEach(Array(result.issues.enumerated()), id: \.offset) { _, issue in Text(issue).font(.caption).foregroundStyle(.orange).textSelection(.enabled) }
+                }.padding(16).frame(maxWidth: .infinity, alignment: .leading).background(.white.opacity(0.7), in: RoundedRectangle(cornerRadius: 12))
+            }
         }.padding(30) }
     }
     private var dockerView: some View {
@@ -622,6 +720,8 @@ private struct SampleMosaic: View {
 
 private struct Treemap: View {
     let entries: [DiskEntry]
+    let totalBytes: Int64
+    let displayName: (DiskEntry) -> String
     let onSelect: (DiskEntry) -> Void
     let onOpen: (DiskEntry) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -629,14 +729,14 @@ private struct Treemap: View {
         GeometryReader { proxy in
             let positive = entries.filter { $0.allocatedBytes > 0 }
             let shown = Array(positive.prefix(40))
-            let total = positive.reduce(0.0) { $0 + Double($1.allocatedBytes) }
+            let total = max(Double(totalBytes), positive.reduce(0.0) { $0 + Double($1.allocatedBytes) })
             let shownTotal = shown.reduce(0.0) { $0 + Double($1.allocatedBytes) }
             let fraction = total > 0 ? CGFloat(shownTotal / total) : 0
             let mapRect = CGRect(x: 0, y: 0, width: proxy.size.width * fraction, height: proxy.size.height)
             let rectangles = layout(shown, in: mapRect, depth: 0)
             ZStack(alignment: .topLeading) {
                 RoundedRectangle(cornerRadius: 12).fill(Palette.ink.opacity(0.06))
-                if positive.count > shown.count && proxy.size.width - mapRect.width > 45 {
+                if total > shownTotal && proxy.size.width - mapRect.width > 45 {
                     Text("Outros\n\(bytes(Int64(total - shownTotal)))").font(.caption.bold()).foregroundStyle(Palette.muted)
                         .frame(width: proxy.size.width - mapRect.width, height: proxy.size.height)
                         .position(x: mapRect.maxX + (proxy.size.width - mapRect.width) / 2, y: proxy.size.height / 2)
@@ -647,7 +747,7 @@ private struct Treemap: View {
                             RoundedRectangle(cornerRadius: 6).fill(Palette.colors[index % Palette.colors.count])
                             if item.rect.width > 70 && item.rect.height > 42 {
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text(item.entry.name).font(.system(size: 12, weight: .bold)).lineLimit(1)
+                                    Text(displayName(item.entry)).font(.system(size: 12, weight: .bold)).lineLimit(1)
                                     if item.rect.height > 65 { Text(bytes(item.entry.allocatedBytes)).font(.system(size: 10)).opacity(0.85) }
                                 }.foregroundStyle(.white).padding(10)
                             }
@@ -655,7 +755,7 @@ private struct Treemap: View {
                     }.buttonStyle(.plain)
                         .frame(width: max(0, item.rect.width - 3), height: max(0, item.rect.height - 3))
                         .position(x: item.rect.midX, y: item.rect.midY)
-                        .accessibilityLabel("\(item.entry.name), \(bytes(item.entry.allocatedBytes))")
+                        .accessibilityLabel("\(displayName(item.entry)), \(bytes(item.entry.allocatedBytes))")
                         .accessibilityHint(item.entry.kind == .directory ? "Clique para abrir." : "Selecione para detalhes.")
                 }
             }.clipShape(RoundedRectangle(cornerRadius: 12))

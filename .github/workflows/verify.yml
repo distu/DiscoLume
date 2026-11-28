@@ -14,3 +14,5 @@ jobs:
         run: ./Scripts/build.sh
       - name: Conferir bloqueio de rede com controle positivo
         run: python3 Scripts/test-network-denial.py out/DiscoLume.app
+      - name: Provar leitura global e bloqueio de escrita sem autorização
+        run: python3 Scripts/test-disk-read.py out/DiscoLume.app

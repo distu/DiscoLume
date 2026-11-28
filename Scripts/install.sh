@@ -1,7 +1,6 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-Scripts/build.sh
 dest="$HOME/Applications/DiscoLume.app"
 mkdir -p "$HOME/Applications"
 if [ -e "$dest" ]; then
@@ -10,7 +9,7 @@ if [ -e "$dest" ]; then
 fi
 stage="$(mktemp -d "$HOME/Applications/.discolume-install.XXXXXX")"
 trap 'rmdir "$stage" 2>/dev/null || true' EXIT
-ditto out/DiscoLume.app "$stage/DiscoLume.app"
+DISCOLUME_BUILD_OUTPUT="$stage" Scripts/build.sh
 Scripts/verify.sh "$stage/DiscoLume.app"
 if [ -e "$dest" ]; then
     # Publish one complete bundle atomically, including during a running session.

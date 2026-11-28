@@ -38,6 +38,25 @@ final class VolumeBrowser: ObservableObject {
         key(for: volume).flatMap { defaults.data(forKey: $0) } != nil
     }
 
+    fileprivate func restore(_ volume: LocalVolume) -> URL? {
+        guard let key = key(for: volume), let data = defaults.data(forKey: key) else { return nil }
+        var stale = false
+        if let url = try? URL(resolvingBookmarkData: data, options: [.withSecurityScope, .withoutUI, .withoutMounting],
+                              relativeTo: nil, bookmarkDataIsStale: &stale), url.startAccessingSecurityScopedResource() {
+            if matches(url, volume: volume) {
+                if stale { remember(url, key: key) }
+                return url
+            }
+            url.stopAccessingSecurityScopedResource()
+        }
+        return nil
+    }
+
+    fileprivate func snapshot() throws -> [LocalVolume] {
+        volumes = try LocalVolumes.discover()
+        return volumes
+    }
+
     func forget(_ volume: LocalVolume) {
         if let key = key(for: volume) {
             defaults.removeObject(forKey: key)
@@ -45,24 +64,13 @@ final class VolumeBrowser: ObservableObject {
         }
     }
 
-    func select(_ requested: LocalVolume, authorize: Bool = false, start: (URL, URL) -> Void) {
+    func select(_ requested: LocalVolume, authorize: Bool = false, start: (LocalVolume, URL) -> Void) {
         do {
             let volume = try current(requested)
-            let storageKey = key(for: volume)
-            if !authorize, let storageKey, let data = defaults.data(forKey: storageKey) {
-                var stale = false
-                if let url = try? URL(resolvingBookmarkData: data,
-                                      options: [.withSecurityScope, .withoutUI, .withoutMounting],
-                                      relativeTo: nil, bookmarkDataIsStale: &stale),
-                   url.startAccessingSecurityScopedResource() {
-                    defer { url.stopAccessingSecurityScopedResource() }
-                    if matches(url, volume: volume) {
-                        if stale { remember(url, key: storageKey) }
-                        start(volume.url, url)
-                        return
-                    }
-                }
-                defaults.removeObject(forKey: storageKey)
+            if !authorize, let saved = restore(volume) {
+                defer { saved.stopAccessingSecurityScopedResource() }
+                start(volume, saved)
+                return
             }
             // A readable root supports an immediate, potentially partial scan. Ask for
             // a Powerbox grant only on explicit request or if the root itself is denied.
@@ -70,7 +78,7 @@ final class VolumeBrowser: ObservableObject {
                 let fd = open(volume.url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
                 if fd >= 0 {
                     close(fd)
-                    start(volume.url, volume.url)
+                    start(volume, volume.url)
                     return
                 }
             }
@@ -92,7 +100,7 @@ final class VolumeBrowser: ObservableObject {
                 return
             }
             if let key = key(for: live) { remember(selected, key: key) }
-            start(live.url, selected)
+            start(live, selected)
         } catch { message = error.localizedDescription }
     }
 
@@ -136,8 +144,33 @@ final class VolumeBrowser: ObservableObject {
     }
 }
 
+@MainActor
+final class MacAccessSession {
+    let volumes: [LocalVolume]
+    private(set) var notices = [String]()
+    private var grants = [URL]()
+
+    static func begin() throws -> MacAccessSession {
+        let browser = VolumeBrowser()
+        let mounted = try browser.snapshot()
+        let session = MacAccessSession(volumes: try LocalVolumes.analysisRoots(for: mounted))
+        for volume in mounted where browser.hasSavedGrant(for: volume) {
+            if let url = browser.restore(volume) { session.grants.append(url) }
+            else { session.notices.append("Autorização salva indisponível para " + volume.name + ". Usando o acesso atual.") }
+        }
+        return session
+    }
+
+    private init(volumes: [LocalVolume]) { self.volumes = volumes }
+    func finish() {
+        grants.forEach { $0.stopAccessingSecurityScopedResource() }
+        grants.removeAll()
+    }
+    deinit { grants.forEach { $0.stopAccessingSecurityScopedResource() } }
+}
+
 struct VolumeSidebar: View {
-    let onVolume: (URL, URL) -> Void
+    let onVolume: (LocalVolume, URL) -> Void
     @StateObject private var browser = VolumeBrowser()
     private let notifications = NSWorkspace.shared.notificationCenter
     @State private var refreshID = 0
